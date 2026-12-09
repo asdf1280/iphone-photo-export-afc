@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import asyncio
 import os
 import re
@@ -29,11 +30,13 @@ PROGRESS_WIDTH = 20
 
 COCOA_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
 
-AFC_CHUNK_SIZE = 24 * 1024 * 1024
-WRITE_QUEUE_SIZE = 100
-
+AFC_CHUNK_SIZE = 4 * 1024 * 1024
+WRITE_QUEUE_SIZE = 1024
+PRODUCER_FLUSH_THRESHOLD = 4 * 1024 * 1024 * 1024 # 4 GiB is the threshold for flushing chunks to the queue despite fragmentation.
 MAX_CONCURRENT_PRODUCERS = 8
 
+# Maximum possible RAM usage solely by contents: PRODUCER_FLUSH_THRESHOLD * MAX_CONCURRENT_PRODUCERS + WRITE_QUEUE_SIZE * AFC_CHUNK_SIZE (bytes)
+# Of course, this number isn't likely to be reached.
 
 # ============================================================
 # Filename utilities
@@ -861,11 +864,26 @@ async def copy_photos(
 
             last_line_width = 0
             ongoing_states = list[dict[str, any]]()
+            last_render_time = 0.0
+
             def render_progress():
-                nonlocal last_line_width, ongoing_states
+                nonlocal last_line_width, ongoing_states, last_render_time
+
+                now = time.monotonic()
+
+                # Limit rendering to once every 0.1 seconds.
+                if now - last_render_time < 0.1:
+                    return
+
+                last_render_time = now
+
+                # Sort by total_chunks in descending order (stable sort).
+                ongoing_states.sort(
+                    key=lambda state: state["total_chunks"],
+                    reverse=True
+                )
 
                 # Overall progress is weighted equally per file.
-                # The current file contributes one partial file.
                 overall_progress = copied_files / total
 
                 filled = min(
@@ -882,24 +900,27 @@ async def copy_photos(
 
                 line = f"{bar} {copied_files}/{total}"
 
-                total_pending_chunks = 0
+                misc_found = 0
+                misc_saved = 0
+                misc_received = 0
                 i = 0
 
                 for state in ongoing_states:
                     filename = state["destination"].name
 
                     if state["completed"]:
-                        nline = f"[DONE] {filename} ({get_nice_file_size(state['file_size'])})"
+                        nline = (
+                            f"[DONE] {filename} "
+                            f"({get_nice_file_size(state['file_size'])})"
+                        )
                         print("\r" + nline.ljust(last_line_width))
                         last_line_width = 0
                         continue
 
-                    total_pending_chunks += (
-                        state["total_chunks"]
-                        - state["copied_chunks"]
-                    )
-
-                    if i == 3:
+                    if i >= 4:
+                        misc_found += state["total_chunks"]
+                        misc_received += state["received_chunks"]
+                        misc_saved += state["copied_chunks"]
                         continue
 
                     current_chunk = (
@@ -908,23 +929,28 @@ async def copy_photos(
                         else state["copied_chunks"]
                     )
 
-                    line += (
-                        f" {filename} "
-                        f"[{current_chunk}/{state['total_chunks']}] "
-                    )
+                    line += f" {filename} "
+
+                    if state["total_chunks"] != state["received_chunks"]:
+                        line += (
+                            f"[{current_chunk}/"
+                            f"{state['received_chunks']}/"
+                            f"{state['total_chunks']}] "
+                        )
+                    else:
+                        line += (
+                            f"[{current_chunk}/"
+                            f"{state['total_chunks']}/"
+                            f"{state['total_chunks']}] "
+                        )
 
                     i += 1
 
                 # Pending chunks.
-                if total_pending_chunks > 0:
-                    line += (
-                        f" (+{total_pending_chunks})"
-                    )
+                if misc_found > 0:
+                    line += f" (+{misc_saved}/{misc_received}/{misc_found})"
 
-                last_line_width = max(
-                    last_line_width,
-                    len(line)
-                )
+                last_line_width = max(last_line_width, len(line))
 
                 print(
                     "\r" + line.ljust(last_line_width),
@@ -932,7 +958,7 @@ async def copy_photos(
                     flush=True
                 )
 
-                # Delete completed states
+                # Delete completed states.
                 ongoing_states = [
                     state for state in ongoing_states
                     if not state["completed"]
@@ -942,6 +968,7 @@ async def copy_photos(
             # Producer worker: AFC reader
             # ------------------------------------------------
 
+            lock = asyncio.Lock()
             async def producer_worker(worker_id: int):
                 """
                 Each worker independently reads files from the job queue.
@@ -953,7 +980,7 @@ async def copy_photos(
                 process different files concurrently.
                 """
 
-                nonlocal ongoing_states
+                nonlocal ongoing_states, lock
 
                 while True:
                     job = await jobs.get()
@@ -979,6 +1006,7 @@ async def copy_photos(
                             "timestamp": timestamp,
                             "file_size": file_size,
                             "total_chunks": total_chunks,
+                            "received_chunks": 0,
                             "copied_chunks": 0,
                             "active_chunk": None,
                             "completed": False
@@ -992,6 +1020,18 @@ async def copy_photos(
 
                         try:
                             remaining = file_size
+
+                            chunks = list[(int, dict[str, any], bytes)]()
+                            total_buf_bytes = 0
+
+                            async def flush_chunks():
+                                nonlocal total_buf_bytes, chunks
+                                async with lock:
+                                    for chunk in chunks:
+                                        await queue.put(chunk)
+                                        render_progress()
+                                chunks.clear()
+                                total_buf_bytes = 0
 
                             while remaining > 0:
 
@@ -1021,22 +1061,20 @@ async def copy_photos(
 
                                 chunk = bytes(buffer)
 
-                                # This blocks whenever the shared queue
-                                # reaches WRITE_QUEUE_SIZE.
-                                await queue.put(
-                                    (file_id, state, chunk)
-                                )
+                                total_buf_bytes += len(chunk)
+
+                                chunks.append((file_id, state, chunk))
+                                state["received_chunks"] += 1
+
+                                if total_buf_bytes >= PRODUCER_FLUSH_THRESHOLD:
+                                    await flush_chunks()
 
                                 remaining -= len(chunk)
 
-                            # Signal the end of this file.
-                            # The consumer closes its corresponding
-                            # local file handle after processing all chunks.
-                            await queue.put(
-                                (file_id, state, None)
-                            )
+                            chunks.append((file_id, state, None))  # EOF marker
 
-                            render_progress()
+                            # Don't begin copying until the whole file is copied into memory, unless the file is very large.
+                            await flush_chunks()
 
                         finally:
                             await afc.fclose(remote_file)
