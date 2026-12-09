@@ -616,7 +616,6 @@ async def copy_photos(
                 # Ordinary, non-burst asset
                 # ----------------------------------------------------
                 if group_key is None:
-                    print(asset["Z_PK"], asset["ZDIRECTORY"])
                     files = await discover_asset_files(cache, asset)
 
                     if not files:
