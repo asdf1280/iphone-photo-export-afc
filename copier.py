@@ -9,6 +9,9 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 
+import ctypes
+from ctypes import wintypes
+
 from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.services.afc import AfcService
 
@@ -115,6 +118,85 @@ def validate_yyyymm(value: str) -> str:
     datetime.strptime(value, "%Y%m")
     return value
 
+def set_file_timestamps(path: Path, timestamp: float):
+    """
+    Set Windows file creation and modification times.
+
+    timestamp: Unix timestamp in seconds.
+    """
+    if os.name != "nt":
+        raise OSError(
+            "Setting file creation time requires Windows."
+        )
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", wintypes.DWORD),
+            ("dwHighDateTime", wintypes.DWORD),
+        ]
+
+    # FILETIME counts 100-nanosecond intervals since 1601-01-01 UTC.
+    filetime_value = int(
+        (timestamp + 11644473600) * 10_000_000
+    )
+
+    filetime = FILETIME(
+        filetime_value & 0xFFFFFFFF,
+        filetime_value >> 32
+    )
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+
+    kernel32.SetFileTime.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    kernel32.SetFileTime.restype = wintypes.BOOL
+
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.CreateFileW(
+        str(path),
+        0x0100,             # FILE_WRITE_ATTRIBUTES
+        0x00000007,         # FILE_SHARE_READ | WRITE | DELETE
+        None,
+        3,                  # OPEN_EXISTING
+        0x00000080,         # FILE_ATTRIBUTE_NORMAL
+        None,
+    )
+
+    invalid_handle = ctypes.c_void_p(-1).value
+
+    if handle == invalid_handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    try:
+        result = kernel32.SetFileTime(
+            handle,
+            ctypes.byref(filetime),  # Creation time
+            None,                    # Preserve access time
+            ctypes.byref(filetime),  # Last modification time
+        )
+
+        if not result:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    finally:
+        kernel32.CloseHandle(handle)
 
 # ============================================================
 # AFC directory cache
@@ -278,34 +360,6 @@ def read_assets(database_path: Path):
 
     finally:
         connection.close()
-
-
-# ============================================================
-# Progress reporting
-# ============================================================
-
-def print_progress(done: int, total: int, pending: int = 0):
-    percent = int(done * 100 / total) if total else 100
-
-    filled = int(PROGRESS_WIDTH * done / total) if total else PROGRESS_WIDTH
-
-    bar = "=" * filled + " " * (PROGRESS_WIDTH - filled)
-
-    if pending != 0:
-        print(
-            f"\r[{bar}] {percent:2d}% "
-            f"{done} / {total} (+{pending})                 ",
-            end="",
-            flush=True
-        )
-        return
-    else:
-        print(
-            f"\r[{bar}] {percent:2d}% {done} / {total}               ",
-            end="",
-            flush=True
-        )
-
 
 # ============================================================
 # Remote file discovery
@@ -652,7 +706,8 @@ async def copy_photos(
                         copy_plan.append(
                             (
                                 remote_source,
-                                output_root / folder / output_name
+                                output_root / folder / output_name,
+                                dt.timestamp()
                             )
                         )
 
@@ -677,7 +732,7 @@ async def copy_photos(
                     ),
                     group[0]
                 )
-                key_asset, _ = key_entry
+                key_asset, key_dt = key_entry
 
                 key_files = await discover_asset_files(cache, key_asset)
                 burst_folder_name = avalanche_folder_name(key_asset)
@@ -712,11 +767,12 @@ async def copy_photos(
                             output_root
                             / folder
                             / burst_folder_name
-                            / output_name
+                            / output_name,
+                            key_dt.timestamp()
                         )
                     )
 
-                for other_asset, _ in group:
+                for other_asset, other_dt in group:
                     if other_asset is key_asset:
                         continue
 
@@ -743,7 +799,8 @@ async def copy_photos(
                                 output_root
                                 / folder
                                 / burst_folder_name
-                                / candidate
+                                / candidate,
+                                other_dt.timestamp()
                             )
                         )
 
@@ -774,9 +831,9 @@ async def copy_photos(
             # Its entries are small metadata tuples, not file contents.
             jobs = asyncio.Queue()
 
-            for file_id, (remote_source, destination) in enumerate(copy_plan):
+            for file_id, (remote_source, destination, timestamp) in enumerate(copy_plan):
                 jobs.put_nowait(
-                    (file_id, remote_source, destination)
+                    (file_id, remote_source, destination, timestamp)
                 )
 
             STOP = object()
@@ -883,7 +940,7 @@ async def copy_photos(
                         if job is STOP:
                             return
 
-                        file_id, remote_source, destination = job
+                        file_id, remote_source, destination, timestamp = job
 
                         # Determine exact chunk count from file size.
                         file_size = int(
@@ -897,6 +954,7 @@ async def copy_photos(
                         state = {
                             "file_id": file_id,
                             "destination": destination,
+                            "timestamp": timestamp,
                             "file_size": file_size,
                             "total_chunks": total_chunks,
                             "queued_items": 0,
@@ -1020,6 +1078,12 @@ async def copy_photos(
 
                                 await asyncio.to_thread(
                                     current_file.close
+                                )
+
+                                await asyncio.to_thread(
+                                    set_file_timestamps,
+                                    destination,
+                                    state["timestamp"]
                                 )
 
                                 copied_files += 1
