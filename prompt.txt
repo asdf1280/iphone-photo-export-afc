@@ -1,0 +1,477 @@
+# iPhone Photo Copier — Python Implementation
+
+Write a Python program using `pymobiledevice3` to export photos and their associated resources from an iPhone to a PC through AFC.
+
+The program must use the iPhone's `Photos.sqlite` database to identify assets, locate their corresponding files, and organize the exported files.
+
+## 1. Prerequisites and Configuration
+
+Use:
+- Python 3
+- `pymobiledevice3`
+- `asyncio`
+- SQLite
+- AFC through `pymobiledevice3`
+
+Connection:
+- `create_using_usbmux()` from `pymobiledevice3.lockdown`
+- `AfcService` from `pymobiledevice3.services.afc`
+
+Define the following configuration values:
+
+- `REMOTE_PHOTO_ROOT = "/PhotoData"`
+- `REMOTE_DATABASE = "/PhotoData/Photos.sqlite"`
+- `PROGRESS_WIDTH = 25`
+- `AFC_CHUNK_SIZE = 256 * 1024 * 1024` (256 MiB)
+- `WRITE_QUEUE_SIZE = 10`
+
+Use the Cocoa epoch (January 1, 2001, UTC) when converting Core Data timestamps.
+
+## 2. Database Structure
+
+The primary database is `/PhotoData/Photos.sqlite`.
+
+### ZASSET
+
+Each row represents an asset in the Photos library.
+
+Relevant columns:
+
+| Column | Description |
+|---|---|
+| `Z_PK` | Primary key |
+| `ZADJUSTMENTSSTATE` | Indicates whether an edited version exists |
+| `ZTRASHEDSTATE` | Nonzero if the asset is in Recently Deleted |
+| `ZDIRECTORY` | Directory containing the original asset files |
+| `ZFILENAME` | Original asset's internal filename |
+| `ZDATECREATED` | Cocoa Core Data timestamp in seconds |
+| `ZADDITIONALATTRIBUTES` | Foreign key referencing `ZADDITIONALASSETATTRIBUTES.Z_PK` |
+| `ZAVALANCHEKIND` | Indicates whether the asset belongs to a burst |
+| `ZAVALANCHEUUID` | Identifier shared by assets belonging to the same burst |
+| `ZAVALANCHEPICKTYPE` | Bit field identifying the selected/key image |
+
+### ZADDITIONALASSETATTRIBUTES
+
+Each asset has a corresponding additional-attributes record.
+
+Relevant columns:
+
+| Column | Description |
+|---|---|
+| `Z_PK` | Primary key |
+| `ZORIGINALFILENAME` | Original user-visible filename, used as the export filename |
+
+Join the tables using:
+
+`ZASSET.ZADDITIONALATTRIBUTES = ZADDITIONALASSETATTRIBUTES.Z_PK`
+
+Only assets with a non-NULL `ZDATECREATED` should be selected.
+
+Sort assets by `ZDATECREATED ASC`, followed by `Z_PK ASC`.
+
+## 3. User Interaction
+
+Ask the user for:
+
+1. Beginning month in `YYYYMM` format.
+2. Ending month in `YYYYMM` format.
+3. Output directory.
+
+Both month boundaries are inclusive.
+
+Validate the month inputs:
+- Exactly six digits.
+- Valid calendar month.
+- Beginning month must precede or equal the ending month.
+
+Convert `ZDATECREATED` into a UTC datetime using the Cocoa epoch.
+
+Organize assets by their creation month (`YYYYMM`).
+
+## 4. Filename Utilities
+
+Implement the following functions.
+
+### `get_ext(filenamestr)`
+
+Return the extension without the period.
+
+- Return the substring following the last period.
+- Return an empty string if no extension exists.
+
+### `remove_ext(filenamestr)`
+
+Remove the final extension, if present.
+
+Return the original string if no extension exists.
+
+### `switch_ext(filenamestr, oldext, newext)`
+
+Replace the trailing `.oldext` with `.newext`.
+
+- `oldext` and `newext` must not contain periods.
+- An empty `oldext` means the input has no existing extension.
+- An empty `newext` removes the existing extension.
+- If the specified old extension does not match, preserve the original filename and append the new extension.
+- Extension matching must be case-insensitive.
+
+### `edited_filename(filenamestr)`
+
+Generate the filename for an edited asset.
+
+Examples:
+
+- `IMG_1234.HEIC` → `IMG_E1234.HEIC`
+- `OtherName.HEIC` → `OtherName_E.HEIC`
+
+The `IMG_dddd.ext` pattern is case-insensitive. Preserve the original extension.
+
+### `folder_suffix(index)`
+
+Convert an integer into an alphabetical suffix:
+
+- `0` → `a`
+- `1` → `b`
+- `25` → `z`
+- `26` → `aa`
+
+## 5. AFC Directory Caching
+
+Every remote directory listing must go through a centralized directory-cache class.
+
+Implement `AFCDirectoryCache` with:
+
+- `listdir(directory)`: Normalize the directory path, retrieve its contents from AFC on the first request, and cache the result as a set. Subsequent requests for the same directory must return the cached result.
+- `isdir(directory)`: Check whether a remote path is a directory, returning `False` if the check raises an exception.
+
+No other part of the program should directly call `afc.listdir()`.
+
+Each directory must be listed at most once during the export session.
+
+## 6. Output Directory Allocation
+
+Use an `OutputAllocator` class to allocate collision-free output directories.
+
+### Normal assets
+
+The default directory naming convention is:
+
+`YYYYMM_a`
+
+If any output filename already exists in that directory, allocate:
+
+`YYYYMM_b`, `YYYYMM_c`, etc.
+
+Compare filenames case-insensitively.
+
+The allocator must consider:
+- Files already present on the PC.
+- Files allocated by previously processed assets during the current run.
+- Multiple filenames belonging to the same asset.
+- Reserved directory names.
+
+Detect duplicate output filenames within one asset and raise an error instead of silently overwriting files.
+
+### Trashed assets
+
+Assets with nonzero `ZTRASHEDSTATE` must be stored separately.
+
+Use:
+
+`YYYYMM_trash_a`, `YYYYMM_trash_b`, etc.
+
+Trash assets must never share an output directory with ordinary assets.
+
+### Allocation rules
+
+Implement an allocation method accepting:
+
+- Month.
+- Output filenames.
+- Trashed status.
+- Optional reserved directory names.
+
+Before selecting a directory, check whether any requested filename or reserved directory name conflicts with its existing contents.
+
+Reserve allocated filenames and directory names immediately to prevent collisions with subsequent assets.
+
+## 7. Original Asset Discovery
+
+For each asset, define:
+
+`UUID = remove_ext(ZFILENAME)`
+
+The original asset files are stored under:
+
+`/{ZDIRECTORY}`
+
+List this directory through `AFCDirectoryCache`.
+
+Find every entry whose filename, after removing its extension, matches `UUID` case-insensitively.
+
+This includes associated resources such as:
+
+- HEIC/JPEG originals.
+- Live Photo MOV files.
+- AAE sidecars.
+- Other files sharing the same UUID.
+
+For each matching file, determine its output filename using:
+
+`switch_ext(ZORIGINALFILENAME, get_ext(ZORIGINALFILENAME), get_ext(matched_filename))`
+
+All matching files must be included in the copy plan.
+
+## 8. Edited Asset Discovery
+
+Edited versions are stored under:
+
+`/PhotoData/Mutations/{ZDIRECTORY}/{UUID}/Adjustments/`
+
+Only search for edited resources when `ZADJUSTMENTSSTATE` is nonzero.
+
+Check that the required directory hierarchy exists and can be successfully enumerated.
+
+If any required directory listing fails, skip edited-resource discovery for that asset while preserving its original files.
+
+Find all files matching:
+
+`FullSizeRender.***`
+
+Matching must be case-insensitive and based on the filename without its extension.
+
+For each matching file, determine the output filename using:
+
+`edited_filename(switch_ext(ZORIGINALFILENAME, get_ext(ZORIGINALFILENAME), get_ext(matched_filename)))`
+
+Edited resources must be included in the same asset group as their corresponding originals.
+
+## 9. Burst / Avalanche Handling
+
+Assets belonging to the same burst must be exported together.
+
+Use:
+- `ZAVALANCHEKIND` to identify burst assets.
+- `ZAVALANCHEUUID` to group assets belonging to the same burst.
+- `ZAVALANCHEPICKTYPE` to identify the key image.
+
+A burst group is identified by:
+
+`(YYYYMM, ZAVALANCHEUUID)`
+
+Including the month prevents assets from different export months from being grouped together.
+
+An asset belongs to a burst when `ZAVALANCHEKIND` is truthy.
+
+If an asset has no valid `ZAVALANCHEUUID`, export it as an ordinary individual asset.
+
+### Key image selection
+
+Select the key image using the bit field:
+
+`ZAVALANCHEPICKTYPE & 20`
+
+This identifies either of the key-image flags (4 or 16).
+
+If multiple assets match, select the first one in database order.
+
+If none match, select the first asset in the burst group.
+
+### Burst directory structure
+
+Create one parent output directory for the entire burst.
+
+The directory follows the normal monthly naming and collision-allocation rules.
+
+Inside this directory, create a subdirectory named after the key image's original filename without its extension.
+
+Sanitize the subdirectory name for Windows filesystem compatibility by replacing invalid characters:
+
+`<>:"/\\|?*`
+
+Also remove trailing spaces and periods.
+
+If the filename is unavailable, use `Burst`.
+
+Store all files belonging to the key image inside this subdirectory.
+
+Store all files belonging to the remaining burst assets in the same subdirectory.
+
+If multiple assets produce identical output filenames, append a numbered suffix before the extension:
+
+- `IMG_1234.HEIC`
+- `IMG_1234 (2).HEIC`
+- `IMG_1234 (3).HEIC`
+
+Compare names case-insensitively.
+
+The burst subdirectory name must be reserved during parent-directory allocation to prevent collisions with existing files, previously exported assets, and other reserved directories.
+
+A burst group must be processed exactly once, at the position of its first asset in the database-ordered results.
+
+All burst resources, including edited versions and sidecars, must participate in the same copy plan and progress accounting.
+
+## 10. Build the Complete Copy Plan Before Downloading
+
+Discover all source files and determine all destination paths before copying any asset resources.
+
+This is essential because directory allocation depends on detecting filename collisions across the entire asset.
+
+The copy plan must contain pairs of:
+
+`(remote_source, local_destination)`
+
+Do not download asset resources during discovery.
+
+The plan must account for:
+- Original resources.
+- Edited resources.
+- Live Photo resources.
+- Sidecars.
+- Burst grouping.
+- Trashed assets.
+- Existing output files.
+- Filename collisions.
+
+Only after the complete plan has been constructed should the program begin transferring asset files.
+
+## 11. Download Photos.sqlite
+
+Copy `Photos.sqlite` into the selected output directory before reading the database.
+
+If `Photos.sqlite` already exists locally, reuse it.
+
+Download the database using AFC in chunks rather than loading the entire file into memory.
+
+Use `afc.stat()` to obtain its size and `afc.fread()` to read the data.
+
+After downloading the main database, check the `/PhotoData` directory for:
+
+- `Photos.sqlite-wal`
+- `Photos.sqlite-shm`
+
+If either exists, copy it into the output directory.
+
+Use the centralized directory cache for the directory listing.
+
+## 12. Asynchronous Chunked File Transfer
+
+Implement the actual transfer using an asynchronous producer-consumer pipeline.
+
+### Producer: AFC reader
+
+The producer reads remote files from AFC.
+
+For every file:
+
+1. Obtain its size through `afc.stat()`.
+2. Calculate its total number of chunks.
+3. Open it using `afc.fopen()`.
+4. Read chunks using `afc.fread()`.
+5. Accumulate partial reads until the expected chunk size is reached.
+6. Enqueue each completed chunk.
+7. Enqueue a `None` marker to indicate the end of the current file.
+8. Wait for the consumer to finish writing the file before starting the next file.
+
+Use `AFC_CHUNK_SIZE` as the maximum chunk size.
+
+The queue must be bounded using `WRITE_QUEUE_SIZE`.
+
+### Consumer: Local disk writer
+
+The consumer retrieves queued chunks and writes them to the local destination.
+
+Requirements:
+
+- Create parent directories as needed.
+- Use `asyncio.to_thread()` for blocking filesystem operations.
+- Check that each write writes the complete chunk.
+- Support zero-byte files.
+- Verify that the number of successfully written chunks equals the expected chunk count.
+- Close each local file after completion.
+- Signal the producer when the current file has been completely written.
+
+The producer and consumer must cooperate through an `asyncio.Queue` and an `asyncio.Event`.
+
+Ensure that exceptions and cancellation close open file handles and terminate both tasks cleanly.
+
+Do not load entire large media files into memory.
+
+## 13. Progress Reporting
+
+Progress must be reported for every file being copied.
+
+Use a progress bar containing exactly 25 characters inside square brackets.
+
+The format is:
+
+`[=========================] n/total filename.ext [chunk/total_chunks] (+pending)`
+
+Where:
+
+- The bar represents overall file progress.
+- `n` is the number of fully completed files.
+- `total` is the total number of files in the copy plan.
+- `filename.ext` is the current destination filename.
+- `chunk/total_chunks` represents the current chunk's progress.
+- `(+pending)` represents chunks queued but not yet successfully written.
+
+### Progress calculation
+
+During an active file transfer, calculate overall progress using:
+
+`(completed_files + 1) / total_files`
+
+This ensures the progress bar advances while the current file is being transferred.
+
+Use integer arithmetic when calculating the percentage or filled bar length.
+
+### Rendering behavior
+
+- Update the progress line when a chunk is enqueued or written.
+- Show the active chunk number while writing.
+- Show queued chunks as `(+n)` when the queue contains unwritten chunks.
+- Clear remnants of longer previous lines.
+- When a file completes, print a newline so its completed progress remains visible.
+- Track the previous line width to avoid leftover terminal characters.
+
+All resources in burst subdirectories must be displayed individually.
+
+Do not use a timer-based progress renderer.
+
+## 14. Execution and Summary
+
+Run the producer and consumer as separate asyncio tasks.
+
+Use `asyncio.gather()` to coordinate them.
+
+If either task fails:
+
+- Cancel the other task.
+- Await both tasks with `return_exceptions=True`.
+- Close any remaining file handles.
+- Leave the terminal cursor on a new line.
+- Re-raise the original exception.
+
+After successful completion, print:
+
+- Output directory.
+- Number of copied files.
+- Total transferred bytes.
+- Number of selected database assets.
+
+## 15. Code Quality Requirements
+
+- Organize the program into clearly separated sections.
+- Use type hints where appropriate.
+- Use descriptive function and variable names.
+- Keep filename handling in dedicated utility functions.
+- Centralize AFC directory caching.
+- Separate database access, discovery, allocation, transfer, and progress reporting.
+- Avoid unnecessary abstractions.
+- Avoid downloading files before the complete copy plan is ready.
+- Ensure Windows filesystem compatibility.
+- Preserve the original filenames and associated resource relationships.
+- Do not silently overwrite existing files.
+
+If any requirement is ambiguous or essential implementation details are missing, ask questions before writing the code.
