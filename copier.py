@@ -268,6 +268,7 @@ def read_assets(database_path: Path):
                 ON A.ZADDITIONALATTRIBUTES = D.Z_PK
 
             WHERE A.ZDATECREATED IS NOT NULL
+                AND A.ZSAVEDASSETTYPE != 12
 
             ORDER BY A.ZDATECREATED ASC, A.Z_PK ASC
         """
@@ -615,6 +616,7 @@ async def copy_photos(
                 # Ordinary, non-burst asset
                 # ----------------------------------------------------
                 if group_key is None:
+                    print(asset["Z_PK"], asset["ZDIRECTORY"])
                     files = await discover_asset_files(cache, asset)
 
                     if not files:

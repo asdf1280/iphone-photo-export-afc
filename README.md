@@ -160,6 +160,9 @@ IMG_E2001.HEIC
 If the edited-resource directory hierarchy cannot be enumerated
 successfully, the original resources are still included in the export.
 
+**Photos in Shared with You library aren't exported** because iOS doesn't
+allow AFC to read those files. Save to the album manually to backup them.
+
 ## Progress display
 
 The program displays a 25-character progress bar and the current
