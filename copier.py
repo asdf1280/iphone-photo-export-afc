@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import asyncio
@@ -28,8 +27,10 @@ PROGRESS_INTERVAL = 1
 
 COCOA_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
 
-AFC_CHUNK_SIZE = 256 * 1024 * 1024       # 256 MiB
-WRITE_QUEUE_SIZE = 10                   # 2560 MiB maximum queued data
+AFC_CHUNK_SIZE = 4 * 1024 * 1024       # 4 MiB
+WRITE_QUEUE_SIZE = 1024                 # 4096 MiB maximum queued data
+
+MAX_CONCURRENT_PRODUCERS = 16           # Concurrent AFC readers
 
 
 # ============================================================
@@ -290,7 +291,7 @@ def print_progress(done: int, total: int, pending: int = 0):
 
     bar = "=" * filled + " " * (PROGRESS_WIDTH - filled)
 
-    if not pending == 0:
+    if pending != 0:
         print(
             f"\r[{bar}] {percent:2d}% "
             f"{done} / {total} (+{pending})                 ",
@@ -451,6 +452,21 @@ async def copy_photos(
     if begin_month > end_month:
         raise ValueError(
             "Beginning month must precede ending month."
+        )
+
+    if MAX_CONCURRENT_PRODUCERS < 1:
+        raise ValueError(
+            "MAX_CONCURRENT_PRODUCERS must be at least 1."
+        )
+
+    if AFC_CHUNK_SIZE < 1:
+        raise ValueError(
+            "AFC_CHUNK_SIZE must be at least 1."
+        )
+
+    if WRITE_QUEUE_SIZE < 1:
+        raise ValueError(
+            "WRITE_QUEUE_SIZE must be at least 1."
         )
 
     output_root = Path(output_directory).expanduser().resolve()
@@ -667,8 +683,7 @@ async def copy_photos(
                 burst_folder_name = avalanche_folder_name(key_asset)
 
                 # Allocate one parent folder for this whole burst. The key
-                # asset's own resources stay directly in that folder;
-                # every other frame's resources go into the named subfolder.
+                # asset's resources and other frames go into its subfolder.
                 # Reserving the subfolder name prevents collisions with
                 # existing exports and with the key asset's filenames.
                 key_filenames = [
@@ -689,19 +704,15 @@ async def copy_photos(
                 burst_output_names = set()
 
                 for remote_source, output_name, _ in key_files:
-                    # copy_plan.append(
-                    #     (
-                    #         remote_source,
-                    #         output_root / folder / output_name
-                    #     )
-                    # )
-
                     burst_output_names.add(output_name.casefold())
 
                     copy_plan.append(
                         (
                             remote_source,
-                            output_root / folder / burst_folder_name / output_name
+                            output_root
+                            / folder
+                            / burst_folder_name
+                            / output_name
                         )
                     )
 
@@ -737,7 +748,7 @@ async def copy_photos(
                         )
 
             # ------------------------------------------------
-            # 4. Execute copy plan
+            # 4. Prepare concurrent transfer pipeline
             # ------------------------------------------------
 
             total = len(copy_plan)
@@ -749,54 +760,61 @@ async def copy_photos(
                 print("Nothing to copy.")
                 return
 
+            # All producers share this single bounded queue.
+            #
+            # Each queue item contains:
+            #     (file_id, file_state, chunk)
+            #
+            # chunk=None indicates the end of a file.
             queue = asyncio.Queue(
                 maxsize=WRITE_QUEUE_SIZE
             )
 
+            # Separate queue containing files waiting to be processed.
+            # Its entries are small metadata tuples, not file contents.
+            jobs = asyncio.Queue()
+
+            for file_id, (remote_source, destination) in enumerate(copy_plan):
+                jobs.put_nowait(
+                    (file_id, remote_source, destination)
+                )
+
             STOP = object()
+
+            # One stop marker per producer.
+            for _ in range(MAX_CONCURRENT_PRODUCERS):
+                jobs.put_nowait(STOP)
 
             copied_files = 0
             copied_bytes = 0
-
-            # Shared progress state for both tasks.
-            progress_state = None
-
-            # Width of the previously rendered line.
-            last_line_width = 0
 
             # ------------------------------------------------
             # Progress renderer
             # ------------------------------------------------
 
-            def render_progress():
+            last_line_width = 0
+
+            def render_progress(state):
                 nonlocal last_line_width
-
-                state = progress_state
-
-                if state is None:
-                    return
 
                 completed = state["completed"]
                 total_chunks = state["total_chunks"]
 
-                # Overall progress, weighted equally per file. Every
-                # resource in an avalanche is a normal copy-plan entry, so
-                # burst-internal copies participate in the same progress
-                # accounting and are rendered individually.
+                # Overall progress is weighted equally per file.
+                # The current file contributes one partial file.
                 overall_progress = (
-                    copied_files + 1
+                    copied_files + (0 if completed else 1)
                 ) / total
 
-                # Exactly 25 characters inside the brackets.
                 filled = min(
-                    25,
-                    int(overall_progress * 25)
+                    PROGRESS_WIDTH,
+                    int(overall_progress * PROGRESS_WIDTH)
                 )
 
                 bar = (
                     "["
                     + "=" * filled
-                    + " " * (25 - filled)
+                    + " " * (PROGRESS_WIDTH - filled)
                     + "]"
                 )
 
@@ -809,8 +827,6 @@ async def copy_photos(
                 )
 
                 if not completed:
-                    # Show the active chunk, or the last
-                    # successfully written chunk.
                     current_chunk = (
                         state["active_chunk"]
                         if state["active_chunk"] is not None
@@ -830,7 +846,6 @@ async def copy_photos(
                             f" (+{queued_items - copied_items})"
                         )
 
-                # Clear remnants of longer previous updates.
                 last_line_width = max(
                     last_line_width,
                     len(line)
@@ -842,20 +857,33 @@ async def copy_photos(
                     flush=True
                 )
 
-                # Completed files receive their own permanent line.
                 if completed:
                     print()
                     last_line_width = 0
 
             # ------------------------------------------------
-            # Producer: AFC reader
+            # Producer worker: AFC reader
             # ------------------------------------------------
 
-            async def producer():
-                nonlocal progress_state
+            async def producer_worker(worker_id: int):
+                """
+                Each worker independently reads files from the job queue.
 
-                try:
-                    for remote_source, destination in copy_plan:
+                All workers use the same AfcService instance and the same
+                bounded write queue.
+
+                A worker reads one file at a time, but different workers
+                process different files concurrently.
+                """
+
+                while True:
+                    job = await jobs.get()
+
+                    try:
+                        if job is STOP:
+                            return
+
+                        file_id, remote_source, destination = job
 
                         # Determine exact chunk count from file size.
                         file_size = int(
@@ -866,26 +894,22 @@ async def copy_photos(
                             file_size + AFC_CHUNK_SIZE - 1
                         ) // AFC_CHUNK_SIZE
 
+                        state = {
+                            "file_id": file_id,
+                            "destination": destination,
+                            "file_size": file_size,
+                            "total_chunks": total_chunks,
+                            "queued_items": 0,
+                            "copied_items": 0,
+                            "active_chunk": None,
+                            "completed": False
+                        }
+
                         remote_file = await afc.fopen(
                             remote_source, "r"
                         )
 
                         try:
-                            # Create shared state for this file.
-                            state = {
-                                "destination": destination,
-                                "total_chunks": total_chunks,
-                                "queued_items": 0,
-                                "copied_items": 0,
-                                "active_chunk": None,
-                                "completed": False,
-                                "done_event": asyncio.Event()
-                            }
-
-                            progress_state = state
-
-                            render_progress()
-
                             remaining = file_size
 
                             while remaining > 0:
@@ -895,9 +919,9 @@ async def copy_photos(
                                     remaining
                                 )
 
-                                # Accumulate partial AFC reads so
-                                # every queued chunk has its expected
-                                # size (except the final chunk).
+                                # Accumulate partial AFC reads so every
+                                # queued chunk has its expected size,
+                                # except the final chunk.
                                 buffer = bytearray()
 
                                 while len(buffer) < target_size:
@@ -916,50 +940,39 @@ async def copy_photos(
 
                                 chunk = bytes(buffer)
 
-                                # Producer progress update.
                                 state["queued_items"] += 1
 
-                                render_progress()
-
+                                # This blocks whenever the shared queue
+                                # reaches WRITE_QUEUE_SIZE.
                                 await queue.put(
-                                    (destination, chunk)
+                                    (file_id, state, chunk)
                                 )
 
                                 remaining -= len(chunk)
 
                             # Signal the end of this file.
+                            # The consumer closes its corresponding
+                            # local file handle after processing all chunks.
                             await queue.put(
-                                (destination, None)
+                                (file_id, state, None)
                             )
-
-                            render_progress()
-
-                            # Do not start the next file until
-                            # the consumer has finished this one.
-                            await state["done_event"].wait()
 
                         finally:
                             await afc.fclose(remote_file)
 
-                finally:
-                    # Let the consumer terminate after draining
-                    # all previously queued chunks.
-                    task = asyncio.current_task()
-
-                    if (
-                        not task.cancelling()
-                        and not consumer_task.done()
-                    ):
-                        await queue.put(STOP)
+                    finally:
+                        jobs.task_done()
 
             # ------------------------------------------------
-            # Consumer: local disk writer
+            # Consumer: single local disk writer
             # ------------------------------------------------
 
             async def consumer():
                 nonlocal copied_files, copied_bytes
 
-                current_file = None
+                # Multiple local files can be active in the queue at once.
+                # Keep one local handle for each file until its EOF marker.
+                open_files = {}
 
                 try:
                     while True:
@@ -970,17 +983,8 @@ async def copy_photos(
                             if item is STOP:
                                 break
 
-                            destination, chunk = item
-
-                            state = progress_state
-
-                            if (
-                                state is None
-                                or state["destination"] != destination
-                            ):
-                                raise RuntimeError(
-                                    "Unexpected file in copy queue."
-                                )
+                            file_id, state, chunk = item
+                            destination = state["destination"]
 
                             # --------------------------------
                             # End of file
@@ -997,6 +1001,11 @@ async def copy_photos(
                                     )
 
                                 # Create empty files as well.
+                                current_file = open_files.pop(
+                                    file_id,
+                                    None
+                                )
+
                                 if current_file is None:
 
                                     await asyncio.to_thread(
@@ -1013,18 +1022,11 @@ async def copy_photos(
                                     current_file.close
                                 )
 
-                                current_file = None
-
-                                # Update completed file count.
                                 copied_files += 1
 
                                 state["completed"] = True
 
-                                # Consumer progress update.
-                                render_progress()
-
-                                # Release producer to start next file.
-                                state["done_event"].set()
+                                render_progress(state)
 
                                 continue
 
@@ -1036,9 +1038,9 @@ async def copy_photos(
                                 state["copied_items"] + 1
                             )
 
-                            # Consumer progress update:
-                            # a chunk has started being written.
-                            render_progress()
+                            render_progress(state)
+
+                            current_file = open_files.get(file_id)
 
                             if current_file is None:
 
@@ -1051,6 +1053,8 @@ async def copy_photos(
                                 current_file = await asyncio.to_thread(
                                     destination.open, "wb"
                                 )
+
+                                open_files[file_id] = current_file
 
                             written = await asyncio.to_thread(
                                 current_file.write, chunk
@@ -1066,43 +1070,88 @@ async def copy_photos(
                             state["copied_items"] += 1
                             state["active_chunk"] = None
 
-                            # Consumer progress update:
-                            # a chunk has been successfully written.
-                            render_progress()
+                            render_progress(state)
 
                         finally:
                             queue.task_done()
 
                 finally:
-                    if current_file is not None:
-                        await asyncio.to_thread(
-                            current_file.close
-                        )
+                    # Close every file still open if the consumer fails
+                    # or is cancelled.
+                    for current_file in open_files.values():
+                        try:
+                            await asyncio.to_thread(
+                                current_file.close
+                            )
+                        except Exception:
+                            pass
 
             # ------------------------------------------------
             # 5. Run pipeline
             # ------------------------------------------------
 
-            consumer_task = asyncio.create_task(consumer())
-            producer_task = asyncio.create_task(producer())
+            consumer_task = asyncio.create_task(
+                consumer()
+            )
+
+            producer_tasks = [
+                asyncio.create_task(
+                    producer_worker(worker_id)
+                )
+                for worker_id in range(MAX_CONCURRENT_PRODUCERS)
+            ]
+
+            async def finish_producers():
+                # Wait until every producer has processed its jobs.
+                await asyncio.gather(*producer_tasks)
+
+                # All producer output is now in the write queue.
+                # STOP is placed after that output, so the consumer
+                # drains the queue before terminating.
+                await queue.put(STOP)
+
+            coordinator_task = asyncio.create_task(
+                finish_producers()
+            )
 
             try:
-                await asyncio.gather(
-                    producer_task,
-                    consumer_task
+                # Monitor both sides of the pipeline.
+                #
+                # If the consumer fails, producer workers are cancelled
+                # instead of remaining blocked on queue.put().
+                #
+                # If a producer fails, the coordinator fails and the
+                # consumer is cancelled as well.
+                done, pending = await asyncio.wait(
+                    (coordinator_task, consumer_task),
+                    return_when=asyncio.FIRST_COMPLETED
                 )
 
+                if consumer_task in done:
+                    await consumer_task
+
+                    if not coordinator_task.done():
+                        raise RuntimeError(
+                            "Consumer terminated before producers finished."
+                        )
+
+                await coordinator_task
+                await consumer_task
+
             except BaseException:
-                producer_task.cancel()
+                coordinator_task.cancel()
                 consumer_task.cancel()
 
+                for task in producer_tasks:
+                    task.cancel()
+
                 await asyncio.gather(
-                    producer_task,
+                    coordinator_task,
                     consumer_task,
+                    *producer_tasks,
                     return_exceptions=True
                 )
 
-                # Leave the terminal cursor on a new line.
                 if last_line_width:
                     print()
 
@@ -1118,7 +1167,6 @@ async def copy_photos(
             print(f"Copied files: {copied_files}")
             print(f"Transferred bytes: {copied_bytes:,}")
             print(f"Selected assets: {len(selected_assets)}")
-
 
 
 # ============================================================
